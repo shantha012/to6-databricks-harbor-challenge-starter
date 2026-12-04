@@ -55,7 +55,82 @@ print({"closed": CLOSED_TABLE, "new": NEW_TABLE, "output_schema": OUTPUT_SCHEMA,
 
 # COMMAND ----------
 
-# Your work here.
+# DBTITLE 1,Know the group's result: label, counts, baseline
+# 1. Know the group's result (CHALLENGE.md outcome 1, rule 4, rule 5)
+#
+# What the label records:
+# The label is the column the model learns to predict. Here it is exam_result in closed_returns:
+# the group's recorded result for a return's examination, written to its case records when the
+# examination closes.
+#   'change'    -> 1 (positive class): the closed examination changed the tax as filed
+#   'no change' -> 0: the closed examination left the return as filed
+#   empty       -> no label: the examination had not closed when the extract was made, so the
+#                  row is neither outcome and is excluded from training and evaluation (rule 4).
+# The label is an examination outcome, never a finding about a taxpayer (rule 8).
+import pandas as pd
+
+# Pinned input versions (Catalog Explorer > History); record these under "Files and limits".
+CLOSED_VERSION = 34
+NEW_VERSION = 13
+closed_sdf = spark.read.option("versionAsOf", CLOSED_VERSION).table(CLOSED_TABLE)
+new_sdf = spark.read.option("versionAsOf", NEW_VERSION).table(NEW_TABLE)
+
+# Fixed input row order so every replay sees the same rows in the same order.
+closed = closed_sdf.toPandas().sort_values("return_id", kind="mergesort").reset_index(drop=True)
+new = new_sdf.toPandas().sort_values("return_id", kind="mergesort").reset_index(drop=True)
+assert closed["return_id"].is_unique and new["return_id"].is_unique
+assert len(new) == 500, len(new)
+
+# Normalise empty strings to missing, then check no unexpected label values exist.
+LABEL_MAP = {"change": 1, "no change": 0}
+result = closed["exam_result"].map(
+    lambda v: None if v is None or (isinstance(v, str) and v.strip() == "") else v
+)
+unexpected = sorted(set(result.dropna()) - set(LABEL_MAP))
+assert not unexpected, f"Unexpected exam_result values: {unexpected}"
+
+closed["is_closed"] = result.notna()
+closed["label"] = result.map(LABEL_MAP).astype("Int64")  # <NA> where the examination had not closed
+
+# Count the label's values before training anything.
+label_counts = pd.crosstab(
+    closed["tax_year"], result.fillna("empty (not closed)"), margins=True, margins_name="total"
+)
+print("exam_result counts by tax year (all closed_returns rows):")
+display(label_counts.reset_index())
+
+# Eligible rows = closed results only. Learn 2020-2022, judge 2023 (rule 5).
+eligible = closed[closed["is_closed"]].copy()
+eligible["label"] = eligible["label"].astype(int)
+train_df = eligible[eligible["tax_year"].between(2020, 2022)]
+holdout_df = eligible[eligible["tax_year"] == 2023]
+assert len(train_df) and len(holdout_df)
+
+# Baseline: the majority class learned on 2020-2022 only, its accuracy measured on 2023.
+majority_class = int(train_df["label"].value_counts().idxmax())
+BASELINE_ACCURACY = float((holdout_df["label"] == majority_class).mean())
+majority_name = {v: k for k, v in LABEL_MAP.items()}[majority_class]
+
+baseline_check = pd.DataFrame([
+    {"step": "learn majority class", "tax_years": "2020-2022",
+     "eligible_rows": len(train_df), "change_1": int(train_df["label"].sum()),
+     "no_change_0": int((train_df["label"] == 0).sum()),
+     "majority_class": majority_name, "accuracy": None},
+    {"step": "measure baseline accuracy", "tax_years": "2023",
+     "eligible_rows": len(holdout_df), "change_1": int(holdout_df["label"].sum()),
+     "no_change_0": int((holdout_df["label"] == 0).sum()),
+     "majority_class": majority_name, "accuracy": round(BASELINE_ACCURACY, 4)},
+])
+print("Baseline check (for the report's check table):")
+display(baseline_check)
+print(
+    f"Baseline: always predict '{majority_name}', learned from {len(train_df)} closed-result returns "
+    f"of tax years 2020-2022; accuracy {BASELINE_ACCURACY:.4f} on the {len(holdout_df)} closed-result "
+    f"2023 returns. Every candidate must beat this accuracy on the same 2023 returns."
+)
+
+
+
 
 # COMMAND ----------
 
@@ -65,7 +140,83 @@ print({"closed": CLOSED_TABLE, "new": NEW_TABLE, "output_schema": OUTPUT_SCHEMA,
 
 # COMMAND ----------
 
-# Your work here.
+# DBTITLE 1,Choose what the model may learn from: features, exclusions, missing amounts
+# 2. Choose what the model may learn from (CHALLENGE.md outcome 2, rules 1 to 3)
+# Every kept feature exists on the filed return (or in the group's records before it is filed),
+# so it is known when a new return is scored, before anyone selects it (rule 1).
+import numpy as np
+
+FEATURE_SPEC = pd.DataFrame([
+    {"feature": "wages_amt", "source_field": "wages_amt (Form 1040 body)",
+     "reason": "size of reported wage income", "timing": "on the return, when filed"},
+    {"feature": "wages_prior_year_amt", "source_field": "wages_amt on the previous year's Form 1040",
+     "reason": "lets the model compare this year's wages with last year's", "timing": "previous year's return, filed before this one"},
+    {"feature": "agi_amt", "source_field": "agi_amt (Form 1040 body)",
+     "reason": "total income after adjustments; gap to wages shows other income", "timing": "on the return, when filed"},
+    {"feature": "deduction_amt", "source_field": "deduction_amt (Form 1040 body)",
+     "reason": "standard or itemized deduction claimed", "timing": "on the return, when filed"},
+    {"feature": "total_tax_amt", "source_field": "total_tax_amt (Form 1040 body)",
+     "reason": "tax reported; 0 is a real reported amount", "timing": "on the return, when filed"},
+    {"feature": "withholding_amt", "source_field": "withholding_amt (Form 1040 body)",
+     "reason": "tax withheld against tax reported; empty filled with 0 only together with the flag below", "timing": "on the return, when filed"},
+    {"feature": "withholding_missing", "source_field": "withholding_amt is empty",
+     "reason": "keeps 'no amount in the extract' different from a true 0 withheld", "timing": "on the return, when filed"},
+    {"feature": "prior_year_amended", "source_field": "prior_year_amended (group's filing records)",
+     "reason": "filer amended last year's return", "timing": "group's records, before this year's return is filed"},
+])
+FEATURES = FEATURE_SPEC["feature"].tolist()
+print("Features kept: source field, reason, timing")
+display(FEATURE_SPEC)
+
+LEFT_OUT = {
+    "return_id": "identifies the return",
+    "tax_year": "defines the train/judge/list split; 2024 lies outside the years learned",
+    "filer_zip": "identifies where the filer lives (rule 2)",
+    "posted_adjustment_amt": "written when a case closes, after selection (rule 1); always 0 for new returns",
+    "synthetic_group": "for the group question only, never a feature (rule 3)",
+    "exam_result": "the label itself",
+}
+print("Left out: " + "; ".join(f"{c} ({why})" for c, why in LEFT_OUT.items()))
+
+AMOUNT_COLS = ["wages_amt", "wages_prior_year_amt", "agi_amt", "deduction_amt", "total_tax_amt", "withholding_amt"]
+
+
+def make_features(df):
+    """Build the model inputs. A fixed fill value (0) plus a missing flag: nothing is fitted to the
+    data, so no 2023 or 2024 information enters this step, and a missing amount stays different
+    from a true zero through withholding_missing."""
+    X = pd.DataFrame(index=df.index)
+    for c in AMOUNT_COLS:
+        X[c] = df[c].astype(float)
+    X["withholding_missing"] = df["withholding_amt"].isna().astype(int)
+    X["withholding_amt"] = X["withholding_amt"].fillna(0.0)
+    X["prior_year_amended"] = df["prior_year_amended"].astype(int)
+    X = X[FEATURES]
+    # Only withholding_amt may be empty in these extracts; stop if another amount is.
+    assert not X.isna().any().any(), X.columns[X.isna().any()].tolist()
+    assert not set(LEFT_OUT) & set(X.columns)
+    return X
+
+
+X_train, y_train = make_features(train_df), train_df["label"].to_numpy()
+X_holdout, y_holdout = make_features(holdout_df), holdout_df["label"].to_numpy()
+X_new = make_features(new)
+
+# Check that a missing amount and a true zero stay different.
+missing_check = pd.DataFrame([
+    {"rows": name, "n": len(df),
+     "withholding_empty": int(df["withholding_amt"].isna().sum()),
+     "withholding_true_zero": int((df["withholding_amt"] == 0).sum()),
+     "flag_1_after": int(X["withholding_missing"].sum()),
+     "zero_with_flag_0_after": int(((X["withholding_amt"] == 0) & (X["withholding_missing"] == 0)).sum())}
+    for name, df, X in [("train 2020-2022", train_df, X_train), ("holdout 2023", holdout_df, X_holdout), ("new 2024", new, X_new)]
+])
+assert (missing_check["withholding_empty"] == missing_check["flag_1_after"]).all()
+assert (missing_check["withholding_true_zero"] == missing_check["zero_with_flag_0_after"]).all()
+print("Empty vs true-zero withholding, before and after building features:")
+display(missing_check)
+print({"X_train": X_train.shape, "X_holdout": X_holdout.shape, "X_new": X_new.shape})
+
 
 # COMMAND ----------
 
