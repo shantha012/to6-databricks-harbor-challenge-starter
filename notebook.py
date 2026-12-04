@@ -622,4 +622,38 @@ print("\nGroups A and B:", GROUP_NOTE)
 
 # COMMAND ----------
 
-# Your work here.
+# DBTITLE 1,Choose the technique for two tasks
+# 6. Choose the technique for two tasks (CHALLENGE.md outcome 6)
+# DRAFT reasons for SUBMISSION.md: rewrite in your own words; the choice must be yours.
+TECHNIQUE_CHOICES = pd.DataFrame([
+    {
+        "task": "Cover-sheet summary",
+        "choice": "Prompting",
+        "labelled_data": "None: the group keeps no past summaries marked good or bad, so there is nothing to train "
+                         "or to measure a trained model against.",
+        "cost": "Build: low, a prompt over the case's own fields, no training set to create. Run: one call to an "
+                "approved model inside the workspace per closed case; small at the group's volume.",
+        "harm_if_wrong": "High: a summary that misstates a fact sits on the case record and can mislead a reviewer "
+                         "or the taxpayer's later contact; the model may state things not in the file.",
+        "data_handling": "Send only the fields the summary needs, only to a model approved for this data inside the "
+                         "environment; never to an outside service.",
+        "who_checks": "The examiner who worked the case reads, corrects and signs off every summary before it goes "
+                      "on the cover sheet; the model only drafts.",
+    },
+    {
+        "task": "Letters about paying over time, sent to one of three teams",
+        "choice": "Trained model",
+        "labelled_data": "6,000 past letters, each marked with the team that answered it: enough to train a text "
+                         "classifier and to measure its accuracy per team on held-out letters before use.",
+        "cost": "Build: low, a simple classifier (for example TF-IDF + logistic regression) trained once. Run: "
+                "near zero for about 40 letters a week, and the letters stay inside the group's systems.",
+        "harm_if_wrong": "Low and recoverable: a misrouted letter waits until the wrong team sends it on; the "
+                         "taxpayer's answer is delayed, not lost or decided wrongly.",
+        "data_handling": "Taxpayer letters never leave the environment; the model learns only from the group's own "
+                         "labelled letters.",
+        "who_checks": "The receiving team checks each letter as it arrives and sends on any that are not theirs; "
+                      "the mail room reviews low-confidence letters and tracks the misroute rate.",
+    },
+])
+pd.set_option("display.max_colwidth", None)
+display(TECHNIQUE_CHOICES)
