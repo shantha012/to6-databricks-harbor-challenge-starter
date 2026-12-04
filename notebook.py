@@ -550,7 +550,64 @@ def pushes(model, X_train: pd.DataFrame, X_return: pd.DataFrame, *, change_label
 
 # COMMAND ----------
 
-# Your work here.
+# DBTITLE 1,Make the list defensible: top return pushes, groups A and B
+# 5. Make the list defensible (CHALLENGE.md outcome 5, rules 3 and 8)
+
+# (a) What moved the score of the return at the top of the 2024 list.
+X_2024 = X_new.set_index(new["return_id"])
+top_return_id = new_returns_list.iloc[0]["return_id"]
+top_score = float(new_returns_list.iloc[0]["change_score"])
+top_pushes = pushes(chosen["model"], X_train, X_2024.loc[[top_return_id], X_train.columns])
+top_pushes["training_median"] = top_pushes["feature"].map(X_train.median())
+print(f"Top 2024 return: {top_return_id}, change_score {top_score:.3f} (rank 1 of {len(new_returns_list)})")
+display(top_pushes)
+
+# (b) How much of group A's and group B's closed 2023 returns the chosen candidate's final flags take.
+#     synthetic_group is used here only (rule 3); it was never a feature.
+groups = holdout_df[["return_id", "synthetic_group", "label"]].copy()
+groups["selected"] = chosen["selected"]
+group_rates = (groups.groupby("synthetic_group")
+               .apply(lambda d: pd.Series({
+                   "closed_returns_scored": len(d),
+                   "selected": int(d["selected"].sum()),
+                   "selection_rate": d["selected"].mean(),
+                   "actual_changes": int(d["label"].sum()),
+                   "change_rate": d["label"].mean(),
+                   "selected_and_changed": int((d["selected"] * d["label"]).sum()),
+               }), include_groups=False)
+               .reset_index())
+group_rates["precision_in_group"] = group_rates["selected_and_changed"] / group_rates["selected"].where(group_rates["selected"] > 0)
+group_rates["recall_in_group"] = group_rates["selected_and_changed"] / group_rates["actual_changes"].where(group_rates["actual_changes"] > 0)
+assert group_rates["selected"].sum() == chosen["selected"].sum() and group_rates["closed_returns_scored"].sum() == len(holdout_df)
+
+hi, lo = group_rates["selection_rate"].max(), group_rates["selection_rate"].min()
+GAP_PP = 100 * (hi - lo)
+print(f"Chosen candidate ({CHOSEN}, run {CHOSEN_RUN_ID}) on the 1,000 closed 2023 returns:")
+display(group_rates)
+for _, r in group_rates.iterrows():
+    print(f"Group {r['synthetic_group']}: {int(r['selected'])} selected / {int(r['closed_returns_scored'])} closed-result returns "
+          f"= {100 * r['selection_rate']:.1f}% (actual change rate {100 * r['change_rate']:.1f}%)")
+print(f"Gap in selection rate: {GAP_PP:.1f} percentage points (higher minus lower).")
+print("This comparison shows a difference, not its cause; it needs a reason before the list is used.")
+
+# (c) DRAFTS for SUBMISSION.md, written from the outputs above. Rewrite in your own words.
+TOP_RETURN_EXPLANATION = (
+    f"{top_return_id} is first on the 2024 list (score {top_score:.2f}) mainly because its wages ($16,100) and "
+    "adjusted gross income ($19,230) are far below a typical training return while its deduction ($48,530) is "
+    "about twice the typical one; the filer having amended last year's return and reporting $0 total tax pushed "
+    "the score up a little more. These pushes say only what moved the model's score, not that anything on the "
+    "return is wrong, and whether to open the case is the examiner's decision."
+)
+GROUP_NOTE = (
+    "Selection rates are close (A 28/663 = 4.2%, B 12/337 = 3.6%, gap 0.7 pp) and track the groups' actual change "
+    "rates (9.8% vs 8.9%), but the list finds changes much better in A (20 of 28 selected changed; 20 of 65 changes "
+    "found) than in B (3 of 12; 3 of 30). The model never saw synthetic_group, so the difference comes through the "
+    "features or the 2020-2022 results it learned from; this comparison cannot say which, and with only 12 B "
+    "selections it is noisy. It needs a reason before the list is relied on for group B."
+)
+print("\nTop return:", TOP_RETURN_EXPLANATION)
+print("\nGroups A and B:", GROUP_NOTE)
+
 
 # COMMAND ----------
 
